@@ -1,3 +1,7 @@
+// preparar_usb.c: prepara la USB (crea la particion FAT32 y copia BOOTX64.EFI) para que arranque
+// Proyecto 3 - Sistemas Operativos
+// Hay que ejecutarlo como administrador
+
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
 #include <winioctl.h>
@@ -7,16 +11,12 @@
 #include <string.h>
 #include <stdbool.h>
 
-#ifdef _MSC_VER
-#pragma comment(lib, "advapi32.lib")
-#endif
-
 #define MAX_DRIVES           16
 #define MAX_LOCKED_VOLUMES   16
 #define SECTOR_SIZE          512ULL
-#define PART_START_LBA       2048ULL            /* 1 MiB de alineacion */
-#define MIN_USB_BYTES        (64ULL * 1024ULL * 1024ULL) /* Minimo 64 MB para FAT32 */
-#define IO_CHUNK_BYTES       (64ULL * 1024ULL)  /* 64 KB (multiplo de 512) */
+#define PART_START_LBA       2048ULL            // la particion empieza en el sector 2048
+#define MIN_USB_BYTES        (64ULL * 1024ULL * 1024ULL) // minimo 64 MB
+#define IO_CHUNK_BYTES       (64ULL * 1024ULL)  // escribimos de 64 KB en 64 KB
 
 typedef struct {
     DWORD      diskNumber;
@@ -29,8 +29,6 @@ typedef struct {
     BOOLEAN    removable;
     bool       isSystemDisk;
 } DiskInfo;
-
-/* --- Utilidades de consola y manejo de errores --- */
 
 static void print_win32_error(const char *context, DWORD errCode) {
     char msg[512] = {0};
@@ -45,6 +43,7 @@ static void print_win32_error(const char *context, DWORD errCode) {
             context, (unsigned long)errCode, len ? msg : "Error desconocido");
 }
 
+// barra de progreso
 static void draw_progress(const char *stage, int percent) {
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
@@ -80,8 +79,7 @@ static void trim_spaces(char *s) {
     if (start != s) memmove(s, start, strlen(start) + 1);
 }
 
-/* --- Identificacion del disco del sistema y enumeracion de USB --- */
-
+// busca en que disco esta Windows para no tocarlo
 static DWORD get_system_disk_number(void) {
     wchar_t winDir[MAX_PATH] = {0};
     if (!GetWindowsDirectoryW(winDir, MAX_PATH) || winDir[0] == L'\0') {
@@ -107,6 +105,7 @@ static DWORD get_system_disk_number(void) {
     return sysDisk;
 }
 
+// lee los datos de un disco
 static bool query_disk_info(DWORD diskNum, DWORD sysDiskNum, DiskInfo *out) {
     memset(out, 0, sizeof(*out));
     out->diskNumber = diskNum;
@@ -121,7 +120,7 @@ static bool query_disk_info(DWORD diskNum, DWORD sysDiskNum, DiskInfo *out) {
         return false;
     }
 
-    /* Geometria y capacidad */
+    // tamano del disco
     DISK_GEOMETRY_EX geom = {0};
     DWORD bytesRet = 0;
     if (!DeviceIoControl(hDisk, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
@@ -132,7 +131,7 @@ static bool query_disk_info(DWORD diskNum, DWORD sysDiskNum, DiskInfo *out) {
     out->sizeBytes = (uint64_t)geom.DiskSize.QuadPart;
     out->bytesPerSector = geom.Geometry.BytesPerSector;
 
-    /* Propiedades del dispositivo (BusType, Vendor, Product, Serial) */
+    // tipo de conexion, marca, modelo y serial
     STORAGE_PROPERTY_QUERY query = {0};
     query.PropertyId = StorageDeviceProperty;
     query.QueryType  = PropertyStandardQuery;
@@ -162,6 +161,7 @@ static bool query_disk_info(DWORD diskNum, DWORD sysDiskNum, DiskInfo *out) {
     return true;
 }
 
+// solo aceptamos USB que no sean el disco del sistema
 static bool is_valid_target_usb(const DiskInfo *d) {
     if (d->isSystemDisk) return false;
     if (d->busType != BusTypeUsb) return false;
@@ -170,8 +170,7 @@ static bool is_valid_target_usb(const DiskInfo *d) {
     return true;
 }
 
-/* --- Bloqueo y desmontaje de volumenes previos --- */
-
+// desmonta las particiones que ya tenga la USB
 static int lock_and_dismount_disk_volumes(DWORD targetDisk, HANDLE lockedHandles[], int maxHandles) {
     int count = 0;
     wchar_t volName[MAX_PATH] = {0};
@@ -211,7 +210,7 @@ static int lock_and_dismount_disk_volumes(DWORD targetDisk, HANDLE lockedHandles
             DWORD dummy = 0;
             DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &dummy, NULL);
             DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, NULL, 0, NULL, 0, &dummy, NULL);
-            lockedHandles[count++] = hVol; /* Mantener abierto hasta terminar escritura */
+            lockedHandles[count++] = hVol; // lo dejamos abierto hasta terminar
         } else {
             CloseHandle(hVol);
         }
@@ -221,8 +220,7 @@ static int lock_and_dismount_disk_volumes(DWORD targetDisk, HANDLE lockedHandles
     return count;
 }
 
-/* --- Escritura segura en disco fisico --- */
-
+// escribe en una posicion del disco
 static bool write_all_at(HANDLE hDisk, uint64_t byteOffset, const void *buf, DWORD len) {
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)byteOffset;
@@ -232,22 +230,24 @@ static bool write_all_at(HANDLE hDisk, uint64_t byteOffset, const void *buf, DWO
     }
     DWORD written = 0;
     if (!WriteFile(hDisk, buf, len, &written, NULL) || written != len) {
-        print_win32_error("WriteFile fallo (posible desconexion o error de E/S)", GetLastError());
+        print_win32_error("No se pudo escribir en la USB (se desconecto?)", GetLastError());
         return false;
     }
     return true;
 }
 
+// tamano del cluster segun el tamano de la particion
 static uint8_t choose_sectors_per_cluster(uint64_t partSectors) {
     uint64_t partMB = (partSectors * SECTOR_SIZE) / (1024ULL * 1024ULL);
-    if (partMB < 260)   return 1;   /* 512 B */
-    if (partMB < 512)   return 2;   /* 1 KB */
-    if (partMB < 8192)  return 8;   /* 4 KB */
-    if (partMB < 16384) return 16;  /* 8 KB */
-    if (partMB < 32768) return 32;  /* 16 KB */
-    return 64;                      /* 32 KB */
+    if (partMB < 260)   return 1;
+    if (partMB < 512)   return 2;
+    if (partMB < 8192)  return 8;
+    if (partMB < 16384) return 16;
+    if (partMB < 32768) return 32;
+    return 64;
 }
 
+// crea la particion y la formatea en FAT32
 static bool partition_and_format_fat32(const DiskInfo *disk) {
     HANDLE locked[MAX_LOCKED_VOLUMES] = {0};
     int lockedCount = 0;
@@ -268,7 +268,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
         goto cleanup;
     }
 
-    /* 1. Inicializar tabla MBR */
+    // crear la tabla MBR
     draw_progress("Creando tabla de particiones MBR...", 12);
     CREATE_DISK cd = {0};
     cd.PartitionStyle = PARTITION_STYLE_MBR;
@@ -279,7 +279,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
         goto cleanup;
     }
 
-    /* 2. Calcular tamano de particion FAT32 (tope practico de 2 TB para MBR/FAT32) */
+    // tamano de la particion (con MBR maximo 2 TB)
     uint64_t totalDiskSectors = disk->sizeBytes / SECTOR_SIZE;
     if (totalDiskSectors <= PART_START_LBA + 131072ULL) {
         fprintf(stderr, "\n[ERROR] Capacidad insuficiente en la USB para crear particion FAT32.\n");
@@ -291,7 +291,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
     }
     uint32_t totSec32 = (uint32_t)partSectors64;
 
-    /* 3. Crear 1 particion primaria FAT32 LBA (0x0C) */
+    // una sola particion FAT32 (tipo 0x0C)
     DRIVE_LAYOUT_INFORMATION_EX layout = {0};
     layout.PartitionStyle = PARTITION_STYLE_MBR;
     layout.PartitionCount = 1;
@@ -303,7 +303,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
     p->PartitionLength.QuadPart       = (LONGLONG)((uint64_t)totSec32 * SECTOR_SIZE);
     p->PartitionNumber                = 1;
     p->RewritePartition               = TRUE;
-    p->Mbr.PartitionType              = PARTITION_FAT32_XINT13; /* 0x0C */
+    p->Mbr.PartitionType              = PARTITION_FAT32_XINT13;
     p->Mbr.BootIndicator              = TRUE;
     p->Mbr.RecognizedPartition        = TRUE;
     p->Mbr.HiddenSectors              = (DWORD)PART_START_LBA;
@@ -314,7 +314,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
         goto cleanup;
     }
 
-    /* 4. Construir estructuras FAT32 (VBR + FSInfo) */
+    // armar el sector de arranque de FAT32 y el FSInfo
     draw_progress("Formateando particion en FAT32...", 20);
     uint8_t  secPerClus = choose_sectors_per_cluster(totSec32);
     uint16_t rsvdSecCnt = 32;
@@ -344,9 +344,9 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
     *(uint32_t *)(vbr + 28) = (uint32_t)PART_START_LBA;
     *(uint32_t *)(vbr + 32) = totSec32;
     *(uint32_t *)(vbr + 36) = fatSz32;
-    *(uint32_t *)(vbr + 44) = 2;    /* RootClus */
-    *(uint16_t *)(vbr + 48) = 1;    /* FSInfo */
-    *(uint16_t *)(vbr + 50) = 6;    /* BkBootSec */
+    *(uint32_t *)(vbr + 44) = 2;    // cluster de la raiz
+    *(uint16_t *)(vbr + 48) = 1;    // sector del FSInfo
+    *(uint16_t *)(vbr + 50) = 6;    // copia del sector de arranque
     vbr[64] = 0x80;
     vbr[66] = 0x29;
     *(uint32_t *)(vbr + 67) = GetTickCount() ^ 0xCAFEBABEUL;
@@ -363,7 +363,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
 
     uint64_t partBase = PART_START_LBA * SECTOR_SIZE;
 
-    /* Limpiar area reservada (32 sectores) */
+    // poner en cero los sectores reservados
     zeroBuf = (BYTE *)calloc(1, IO_CHUNK_BYTES);
     if (!zeroBuf) {
         fprintf(stderr, "\n[ERROR] Sin memoria disponible.\n");
@@ -371,20 +371,20 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
     }
     if (!write_all_at(hDisk, partBase, zeroBuf, (DWORD)(rsvdSecCnt * SECTOR_SIZE))) goto cleanup;
 
-    /* Escribir VBR, FSInfo y copias de respaldo (sectores 0, 1, 6, 7) */
+    // sector de arranque y FSInfo, con sus copias en 6 y 7
     if (!write_all_at(hDisk, partBase + 0 * SECTOR_SIZE, vbr,    512)) goto cleanup;
     if (!write_all_at(hDisk, partBase + 1 * SECTOR_SIZE, fsinfo, 512)) goto cleanup;
     if (!write_all_at(hDisk, partBase + 6 * SECTOR_SIZE, vbr,    512)) goto cleanup;
     if (!write_all_at(hDisk, partBase + 7 * SECTOR_SIZE, fsinfo, 512)) goto cleanup;
 
-    /* 5. Escribir FAT1 y FAT2 (entradas iniciales + limpieza en bloques) */
+    // escribir las dos tablas FAT
     uint64_t totalFatSectors = (uint64_t)numFATs * fatSz32;
     uint64_t writtenFatSectors = 0;
 
     BYTE firstFatSec[512] = {0};
     *(uint32_t *)(firstFatSec + 0) = 0x0FFFFFF8UL;
     *(uint32_t *)(firstFatSec + 4) = 0x0FFFFFFFUL;
-    *(uint32_t *)(firstFatSec + 8) = 0x0FFFFFFFUL; /* Cluster 2 (raiz) EOC */
+    *(uint32_t *)(firstFatSec + 8) = 0x0FFFFFFFUL; // cluster 2 = carpeta raiz
 
     for (uint8_t f = 0; f < numFATs; f++) {
         uint64_t fatStartSec = PART_START_LBA + rsvdSecCnt + ((uint64_t)f * fatSz32);
@@ -408,7 +408,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
         }
     }
 
-    /* 6. Limpiar cluster del directorio raiz (Cluster 2) */
+    // dejar vacia la carpeta raiz
     uint64_t rootSec = PART_START_LBA + rsvdSecCnt + totalFatSectors;
     if (!write_all_at(hDisk, rootSec * SECTOR_SIZE, zeroBuf, (DWORD)(secPerClus * SECTOR_SIZE))) {
         goto cleanup;
@@ -419,7 +419,7 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
         goto cleanup;
     }
 
-    /* Soltar handles de volumenes viejos para que Windows monte el nuevo FAT32 */
+    // cerramos los volumenes viejos para que Windows monte la particion nueva
     for (int i = 0; i < lockedCount; i++) {
         CloseHandle(locked[i]);
         locked[i] = NULL;
@@ -438,8 +438,7 @@ cleanup:
     return ok;
 }
 
-/* --- Localizar el nuevo volumen montado y copiar BOOTX64.EFI --- */
-
+// espera a que Windows monte la particion nueva
 static bool wait_for_volume_guid(DWORD targetDisk, wchar_t outVolGuid[MAX_PATH]) {
     for (int attempt = 0; attempt < 30; attempt++) {
         wchar_t volName[MAX_PATH] = {0};
@@ -464,7 +463,7 @@ static bool wait_for_volume_guid(DWORD targetDisk, wchar_t outVolGuid[MAX_PATH])
                         VOLUME_DISK_EXTENTS *ext = (VOLUME_DISK_EXTENTS *)extBuf;
                         for (DWORD i = 0; i < ext->NumberOfDiskExtents; i++) {
                             if (ext->Extents[i].DiskNumber == targetDisk) {
-                                /* Verificar que el sistema de archivos ya responde */
+                                // ver si ya se puede usar
                                 wchar_t fsName[32] = {0};
                                 if (GetVolumeInformationW(volName, NULL, 0, NULL, NULL, NULL, fsName, 32)) {
                                     wcsncpy(outVolGuid, volName, MAX_PATH - 1);
@@ -486,6 +485,7 @@ static bool wait_for_volume_guid(DWORD targetDisk, wchar_t outVolGuid[MAX_PATH])
     return false;
 }
 
+// copia BOOTX64.EFI a la USB y verifica
 static bool copy_and_verify_efi(const wchar_t *srcPath, const wchar_t *volGuid, DWORD targetDisk) {
     wchar_t dirEfi[MAX_PATH], dirBoot[MAX_PATH], dstPath[MAX_PATH];
     swprintf(dirEfi,  MAX_PATH, L"%sEFI", volGuid);
@@ -550,7 +550,7 @@ static bool copy_and_verify_efi(const wchar_t *srcPath, const wchar_t *volGuid, 
         return false;
     }
 
-    /* --- Verificacion 1: comparacion byte a byte de BOOTX64.EFI --- */
+    // comparar el archivo copiado con el original
     draw_progress("Verificando integridad de BOOTX64.EFI...", 92);
     SetFilePointer(hSrc, 0, NULL, FILE_BEGIN);
 
@@ -583,7 +583,7 @@ static bool copy_and_verify_efi(const wchar_t *srcPath, const wchar_t *volGuid, 
     CloseHandle(hVerify);
     CloseHandle(hSrc);
 
-    /* --- Verificacion 2: firma MBR y VBR FAT32 en disco fisico --- */
+    // revisar que el MBR y el FAT32 quedaron bien
     draw_progress("Verificando estructura MBR y FAT32...", 97);
     wchar_t diskPath[64];
     swprintf(diskPath, 64, L"\\\\.\\PhysicalDrive%lu", (unsigned long)targetDisk);
@@ -619,17 +619,15 @@ static bool copy_and_verify_efi(const wchar_t *srcPath, const wchar_t *volGuid, 
     return true;
 }
 
-/* --- Programa principal --- */
-
 int main(int argc, char *argv[]) {
-    printf("=== PREPARADOR DE USB BOOTEABLE UEFI (Win32 API) ===\n\n");
+    printf("=== Preparar USB booteable (UEFI) ===\n\n");
 
     if (!is_running_as_admin()) {
-        fprintf(stderr, "[ERROR] Permisos insuficientes. Ejecuta esta herramienta como Administrador.\n");
+        fprintf(stderr, "[ERROR] Hay que ejecutar el programa como administrador.\n");
         return 1;
     }
 
-    /* Ruta al ejecutable UEFI (por defecto esp\EFI\BOOT\BOOTX64.EFI) */
+    // archivo a copiar (se puede pasar otro como argumento)
     wchar_t srcEfi[MAX_PATH] = L"esp\\EFI\\BOOT\\BOOTX64.EFI";
     if (argc >= 2) {
         MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, srcEfi, MAX_PATH);
@@ -679,7 +677,7 @@ int main(int argc, char *argv[]) {
     int choice = 0;
     printf("\nSelecciona el numero de la USB [1-%d] (0 para cancelar): ", usbCount);
     if (scanf("%d", &choice) != 1 || choice == 0) {
-        printf("Operacion cancelada por el usuario.\n");
+        printf("Cancelado.\n");
         return 0;
     }
     if (choice < 1 || choice > usbCount) {
@@ -687,14 +685,14 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Limpiar buffer de entrada */
+    // limpiar el enter que deja el scanf
     int ch;
     while ((ch = getchar()) != '\n' && ch != EOF) {}
 
     DiskInfo target = usbList[choice - 1];
-    /* Doble verificacion de seguridad antes de confirmar */
+    // revisamos otra vez por si acaso
     if (!is_valid_target_usb(&target)) {
-        fprintf(stderr, "[ERROR] Bloqueo de seguridad: el destino seleccionado no es una USB valida.\n");
+        fprintf(stderr, "[ERROR] El disco elegido no es una USB valida.\n");
         return 1;
     }
 
@@ -738,6 +736,6 @@ int main(int argc, char *argv[]) {
 
     printf("\n[EXITO] USB lista y verificada.\n");
     printf("        Estructura creada: EFI\\BOOT\\BOOTX64.EFI en particion FAT32.\n");
-    printf("        Nota: En equipos fisicos, desactiva Secure Boot solo si es un equipo propio.\n");
+    printf("        Recuerda desactivar Secure Boot para que arranque.\n");
     return 0;
 }

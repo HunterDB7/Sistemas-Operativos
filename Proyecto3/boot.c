@@ -1,5 +1,4 @@
-// Programa de arranque UEFI
-// Imprime un mensaje en pantalla y se queda ahi.
+// boot.c: programa de arranque UEFI, muestra un mensaje en pantalla al encender la PC
 // No usamos librerias, solo definimos lo que necesitamos de UEFI.
 
 typedef unsigned long long U64;
