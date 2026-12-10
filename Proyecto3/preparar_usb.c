@@ -225,7 +225,7 @@ static bool write_all_at(HANDLE hDisk, uint64_t byteOffset, const void *buf, DWO
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)byteOffset;
     if (!SetFilePointerEx(hDisk, li, NULL, FILE_BEGIN)) {
-        print_win32_error("SetFilePointerEx fallo al posicionar en el disco", GetLastError());
+        print_win32_error("No se pudo mover la posicion en el disco", GetLastError());
         return false;
     }
     DWORD written = 0;
@@ -247,15 +247,38 @@ static uint8_t choose_sectors_per_cluster(uint64_t partSectors) {
     return 64;
 }
 
-// crea la particion y la formatea en FAT32
-static bool partition_and_format_fat32(const DiskInfo *disk) {
+// lee de una posicion del disco
+static bool read_all_at(HANDLE hDisk, uint64_t byteOffset, void *buf, DWORD len) {
+    LARGE_INTEGER li;
+    li.QuadPart = (LONGLONG)byteOffset;
+    DWORD leidos = 0;
+    if (!SetFilePointerEx(hDisk, li, NULL, FILE_BEGIN)) return false;
+    if (!ReadFile(hDisk, buf, len, &leidos, NULL) || leidos != len) return false;
+    return true;
+}
+
+// llena una entrada de carpeta de FAT32 (32 bytes)
+static void poner_entrada(BYTE *e, const char *nombre, BYTE atributo, uint32_t cluster, uint32_t tamano) {
+    memcpy(e, nombre, 11);               // nombre en formato 8.3, ej: "BOOTX64 EFI"
+    e[11] = atributo;                    // 0x10 = carpeta, 0x20 = archivo
+    *(uint16_t *)(e + 20) = (uint16_t)(cluster >> 16);
+    *(uint16_t *)(e + 26) = (uint16_t)(cluster & 0xFFFF);
+    *(uint32_t *)(e + 28) = tamano;
+}
+
+// crea la particion, la formatea en FAT32 y escribe EFI\BOOT\BOOTX64.EFI
+// todo se escribe directo en el disco, sin que Windows monte la USB a la mitad
+static bool preparar_disco(const DiskInfo *disk, const BYTE *efi, uint32_t efiSize) {
     HANDLE locked[MAX_LOCKED_VOLUMES] = {0};
     int lockedCount = 0;
     HANDLE hDisk = INVALID_HANDLE_VALUE;
     BYTE *zeroBuf = NULL;
+    BYTE *buf = NULL;
+    BYTE *copia = NULL;
     bool ok = false;
+    DWORD bytesRet = 0;
 
-    draw_progress("Desmontando volumenes previos...", 5);
+    draw_progress("Desmontando la USB...", 5);
     lockedCount = lock_and_dismount_disk_volumes(disk->diskNumber, locked, MAX_LOCKED_VOLUMES);
 
     wchar_t diskPath[64];
@@ -268,21 +291,30 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
         goto cleanup;
     }
 
+    zeroBuf = (BYTE *)calloc(1, IO_CHUNK_BYTES);
+    if (!zeroBuf) {
+        fprintf(stderr, "\n[ERROR] No hay memoria.\n");
+        goto cleanup;
+    }
+
+    // borramos el inicio de la particion vieja, asi Windows no la reconoce
+    // mientras estamos escribiendo (si la reconoce puede escribir encima)
+    if (!write_all_at(hDisk, PART_START_LBA * SECTOR_SIZE, zeroBuf, (DWORD)IO_CHUNK_BYTES)) goto cleanup;
+
     // crear la tabla MBR
-    draw_progress("Creando tabla de particiones MBR...", 12);
+    draw_progress("Creando tabla MBR...", 12);
     CREATE_DISK cd = {0};
     cd.PartitionStyle = PARTITION_STYLE_MBR;
     cd.Mbr.Signature  = GetTickCount() ^ 0x5A5A1234UL;
-    DWORD bytesRet = 0;
     if (!DeviceIoControl(hDisk, IOCTL_DISK_CREATE_DISK, &cd, sizeof(cd), NULL, 0, &bytesRet, NULL)) {
-        print_win32_error("IOCTL_DISK_CREATE_DISK fallo", GetLastError());
+        print_win32_error("No se pudo crear la tabla MBR", GetLastError());
         goto cleanup;
     }
 
     // tamano de la particion (con MBR maximo 2 TB)
     uint64_t totalDiskSectors = disk->sizeBytes / SECTOR_SIZE;
     if (totalDiskSectors <= PART_START_LBA + 131072ULL) {
-        fprintf(stderr, "\n[ERROR] Capacidad insuficiente en la USB para crear particion FAT32.\n");
+        fprintf(stderr, "\n[ERROR] La USB es muy pequena.\n");
         goto cleanup;
     }
     uint64_t partSectors64 = totalDiskSectors - PART_START_LBA;
@@ -310,12 +342,12 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
 
     if (!DeviceIoControl(hDisk, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
                          &layout, sizeof(layout), NULL, 0, &bytesRet, NULL)) {
-        print_win32_error("IOCTL_DISK_SET_DRIVE_LAYOUT_EX fallo", GetLastError());
+        print_win32_error("No se pudo crear la particion", GetLastError());
         goto cleanup;
     }
 
-    // armar el sector de arranque de FAT32 y el FSInfo
-    draw_progress("Formateando particion en FAT32...", 20);
+    // calcular los datos de FAT32
+    draw_progress("Formateando en FAT32...", 20);
     uint8_t  secPerClus = choose_sectors_per_cluster(totSec32);
     uint16_t rsvdSecCnt = 32;
     uint8_t  numFATs    = 2;
@@ -327,10 +359,97 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
     uint32_t dataSec = totSec32 - rsvdSecCnt - (numFATs * fatSz32);
     uint32_t countOfClusters = dataSec / secPerClus;
     if (countOfClusters < 65525U) {
-        fprintf(stderr, "\n[ERROR] La particion no alcanza el minimo de clusters para FAT32.\n");
+        fprintf(stderr, "\n[ERROR] La particion es muy pequena para FAT32.\n");
         goto cleanup;
     }
 
+    uint64_t partBase = PART_START_LBA * SECTOR_SIZE;
+    uint32_t bytesClus = secPerClus * (uint32_t)SECTOR_SIZE;
+    uint32_t efiClus = (efiSize + bytesClus - 1) / bytesClus; // clusters que ocupa el archivo
+    // primer sector de datos (cluster 2)
+    uint64_t primerDato = PART_START_LBA + rsvdSecCnt + (uint64_t)numFATs * fatSz32;
+
+    // poner en cero los sectores reservados
+    if (!write_all_at(hDisk, partBase, zeroBuf, (DWORD)(rsvdSecCnt * SECTOR_SIZE))) goto cleanup;
+
+    // escribir las dos tablas FAT en cero
+    uint64_t totalFatSectors = (uint64_t)numFATs * fatSz32;
+    uint64_t writtenFatSectors = 0;
+    for (uint8_t f = 0; f < numFATs; f++) {
+        uint32_t rem = fatSz32;
+        uint64_t curSec = PART_START_LBA + rsvdSecCnt + ((uint64_t)f * fatSz32);
+        while (rem > 0) {
+            uint32_t chunkSecs = (uint32_t)(IO_CHUNK_BYTES / SECTOR_SIZE);
+            if (chunkSecs > rem) chunkSecs = rem;
+            if (!write_all_at(hDisk, curSec * SECTOR_SIZE, zeroBuf, chunkSecs * (DWORD)SECTOR_SIZE)) {
+                goto cleanup;
+            }
+            curSec += chunkSecs;
+            rem -= chunkSecs;
+            writtenFatSectors += chunkSecs;
+
+            int pct = 20 + (int)((writtenFatSectors * 50ULL) / totalFatSectors);
+            draw_progress("Escribiendo tablas FAT32...", pct);
+        }
+    }
+
+    // llenar el inicio de la FAT:
+    // cluster 2 = carpeta raiz, 3 = carpeta EFI, 4 = carpeta BOOT, 5 en adelante = BOOTX64.EFI
+    uint32_t fatBytes = (((5 + efiClus) * 4 + 511) / 512) * 512;
+    buf = (BYTE *)calloc(1, fatBytes);
+    if (!buf) {
+        fprintf(stderr, "\n[ERROR] No hay memoria.\n");
+        goto cleanup;
+    }
+    uint32_t *fat = (uint32_t *)buf;
+    fat[0] = 0x0FFFFFF8UL;
+    fat[1] = 0x0FFFFFFFUL;
+    fat[2] = 0x0FFFFFFFUL;  // 0x0FFFFFFF = fin de la cadena
+    fat[3] = 0x0FFFFFFFUL;
+    fat[4] = 0x0FFFFFFFUL;
+    for (uint32_t i = 0; i < efiClus; i++) {
+        if (i == efiClus - 1) fat[5 + i] = 0x0FFFFFFFUL;
+        else                  fat[5 + i] = 5 + i + 1; // apunta al siguiente cluster
+    }
+    for (uint8_t f = 0; f < numFATs; f++) {
+        uint64_t fatStartSec = PART_START_LBA + rsvdSecCnt + ((uint64_t)f * fatSz32);
+        if (!write_all_at(hDisk, fatStartSec * SECTOR_SIZE, buf, fatBytes)) goto cleanup;
+    }
+    free(buf);
+    buf = NULL;
+
+    // carpetas y archivo
+    draw_progress("Copiando EFI\\BOOT\\BOOTX64.EFI...", 75);
+    buf = (BYTE *)calloc(efiClus, bytesClus); // alcanza para un cluster y para el archivo
+    if (!buf) {
+        fprintf(stderr, "\n[ERROR] No hay memoria.\n");
+        goto cleanup;
+    }
+
+    // carpeta raiz (cluster 2): solo tiene la carpeta EFI
+    poner_entrada(buf, "EFI        ", 0x10, 3, 0);
+    if (!write_all_at(hDisk, (primerDato + 0 * secPerClus) * SECTOR_SIZE, buf, bytesClus)) goto cleanup;
+
+    // carpeta EFI (cluster 3): ".", ".." y la carpeta BOOT
+    memset(buf, 0, bytesClus);
+    poner_entrada(buf,      ".          ", 0x10, 3, 0);
+    poner_entrada(buf + 32, "..         ", 0x10, 0, 0); // 0 = la raiz
+    poner_entrada(buf + 64, "BOOT       ", 0x10, 4, 0);
+    if (!write_all_at(hDisk, (primerDato + 1 * secPerClus) * SECTOR_SIZE, buf, bytesClus)) goto cleanup;
+
+    // carpeta BOOT (cluster 4): ".", ".." y el archivo BOOTX64.EFI
+    memset(buf, 0, bytesClus);
+    poner_entrada(buf,      ".          ", 0x10, 4, 0);
+    poner_entrada(buf + 32, "..         ", 0x10, 3, 0);
+    poner_entrada(buf + 64, "BOOTX64 EFI", 0x20, 5, efiSize);
+    if (!write_all_at(hDisk, (primerDato + 2 * secPerClus) * SECTOR_SIZE, buf, bytesClus)) goto cleanup;
+
+    // contenido de BOOTX64.EFI (desde el cluster 5)
+    memset(buf, 0, (size_t)efiClus * bytesClus);
+    memcpy(buf, efi, efiSize);
+    if (!write_all_at(hDisk, (primerDato + 3 * secPerClus) * SECTOR_SIZE, buf, efiClus * bytesClus)) goto cleanup;
+
+    // armar el sector de arranque de FAT32 y el FSInfo
     BYTE vbr[512] = {0};
     vbr[0] = 0xEB; vbr[1] = 0x58; vbr[2] = 0x90;
     memcpy(vbr + 3,  "MSDOS5.0", 8);
@@ -357,266 +476,65 @@ static bool partition_and_format_fat32(const DiskInfo *disk) {
     BYTE fsinfo[512] = {0};
     *(uint32_t *)(fsinfo + 0)   = 0x41615252UL;
     *(uint32_t *)(fsinfo + 484) = 0x61417272UL;
-    *(uint32_t *)(fsinfo + 488) = countOfClusters - 1U;
-    *(uint32_t *)(fsinfo + 492) = 3U;
+    *(uint32_t *)(fsinfo + 488) = countOfClusters - 3 - efiClus; // clusters libres
+    *(uint32_t *)(fsinfo + 492) = 5 + efiClus;                   // siguiente cluster libre
     fsinfo[510] = 0x55; fsinfo[511] = 0xAA;
 
-    uint64_t partBase = PART_START_LBA * SECTOR_SIZE;
-
-    // poner en cero los sectores reservados
-    zeroBuf = (BYTE *)calloc(1, IO_CHUNK_BYTES);
-    if (!zeroBuf) {
-        fprintf(stderr, "\n[ERROR] Sin memoria disponible.\n");
-        goto cleanup;
-    }
-    if (!write_all_at(hDisk, partBase, zeroBuf, (DWORD)(rsvdSecCnt * SECTOR_SIZE))) goto cleanup;
-
-    // sector de arranque y FSInfo, con sus copias en 6 y 7
-    if (!write_all_at(hDisk, partBase + 0 * SECTOR_SIZE, vbr,    512)) goto cleanup;
+    // el sector de arranque va de ultimo, asi Windows solo reconoce la USB cuando ya esta todo
     if (!write_all_at(hDisk, partBase + 1 * SECTOR_SIZE, fsinfo, 512)) goto cleanup;
-    if (!write_all_at(hDisk, partBase + 6 * SECTOR_SIZE, vbr,    512)) goto cleanup;
     if (!write_all_at(hDisk, partBase + 7 * SECTOR_SIZE, fsinfo, 512)) goto cleanup;
-
-    // escribir las dos tablas FAT
-    uint64_t totalFatSectors = (uint64_t)numFATs * fatSz32;
-    uint64_t writtenFatSectors = 0;
-
-    BYTE firstFatSec[512] = {0};
-    *(uint32_t *)(firstFatSec + 0) = 0x0FFFFFF8UL;
-    *(uint32_t *)(firstFatSec + 4) = 0x0FFFFFFFUL;
-    *(uint32_t *)(firstFatSec + 8) = 0x0FFFFFFFUL; // cluster 2 = carpeta raiz
-
-    for (uint8_t f = 0; f < numFATs; f++) {
-        uint64_t fatStartSec = PART_START_LBA + rsvdSecCnt + ((uint64_t)f * fatSz32);
-        if (!write_all_at(hDisk, fatStartSec * SECTOR_SIZE, firstFatSec, 512)) goto cleanup;
-        writtenFatSectors++;
-
-        uint32_t rem = fatSz32 - 1;
-        uint64_t curSec = fatStartSec + 1;
-        while (rem > 0) {
-            uint32_t chunkSecs = (uint32_t)(IO_CHUNK_BYTES / SECTOR_SIZE);
-            if (chunkSecs > rem) chunkSecs = rem;
-            if (!write_all_at(hDisk, curSec * SECTOR_SIZE, zeroBuf, chunkSecs * (DWORD)SECTOR_SIZE)) {
-                goto cleanup;
-            }
-            curSec += chunkSecs;
-            rem -= chunkSecs;
-            writtenFatSectors += chunkSecs;
-
-            int pct = 20 + (int)((writtenFatSectors * 45ULL) / totalFatSectors);
-            draw_progress("Escribiendo tablas FAT32...", pct);
-        }
-    }
-
-    // dejar vacia la carpeta raiz
-    uint64_t rootSec = PART_START_LBA + rsvdSecCnt + totalFatSectors;
-    if (!write_all_at(hDisk, rootSec * SECTOR_SIZE, zeroBuf, (DWORD)(secPerClus * SECTOR_SIZE))) {
-        goto cleanup;
-    }
+    if (!write_all_at(hDisk, partBase + 6 * SECTOR_SIZE, vbr,    512)) goto cleanup;
+    if (!write_all_at(hDisk, partBase + 0 * SECTOR_SIZE, vbr,    512)) goto cleanup;
 
     if (!FlushFileBuffers(hDisk)) {
-        print_win32_error("FlushFileBuffers fallo al sincronizar el formato FAT32", GetLastError());
+        print_win32_error("No se pudo terminar de escribir en la USB", GetLastError());
         goto cleanup;
     }
 
-    // cerramos los volumenes viejos para que Windows monte la particion nueva
+    // verificar leyendo directo desde la USB
+    draw_progress("Verificando...", 90);
+    BYTE sec[512];
+    if (!read_all_at(hDisk, 0, sec, 512) || sec[510] != 0x55 || sec[511] != 0xAA) {
+        fprintf(stderr, "\n[ERROR] El MBR no quedo bien.\n");
+        goto cleanup;
+    }
+    if (!read_all_at(hDisk, partBase, sec, 512) || memcmp(sec + 82, "FAT32   ", 8) != 0) {
+        fprintf(stderr, "\n[ERROR] El sector de arranque FAT32 no quedo bien.\n");
+        goto cleanup;
+    }
+    copia = (BYTE *)calloc(efiClus, bytesClus);
+    if (!copia) {
+        fprintf(stderr, "\n[ERROR] No hay memoria.\n");
+        goto cleanup;
+    }
+    if (!read_all_at(hDisk, (primerDato + 3 * secPerClus) * SECTOR_SIZE, copia, efiClus * bytesClus) ||
+        memcmp(copia, efi, efiSize) != 0) {
+        fprintf(stderr, "\n[ERROR] BOOTX64.EFI no quedo igual al original.\n");
+        goto cleanup;
+    }
+
+    // cerramos los volumenes viejos y le avisamos a Windows que la USB cambio
     for (int i = 0; i < lockedCount; i++) {
         CloseHandle(locked[i]);
         locked[i] = NULL;
     }
     lockedCount = 0;
-
     DeviceIoControl(hDisk, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, &bytesRet, NULL);
+
+    draw_progress("Listo", 100);
+    printf("\n");
     ok = true;
 
 cleanup:
     free(zeroBuf);
+    free(buf);
+    buf = NULL;
+    free(copia);
     for (int i = 0; i < lockedCount; i++) {
         if (locked[i]) CloseHandle(locked[i]);
     }
     if (hDisk != INVALID_HANDLE_VALUE) CloseHandle(hDisk);
     return ok;
-}
-
-// espera a que Windows monte la particion nueva
-static bool wait_for_volume_guid(DWORD targetDisk, wchar_t outVolGuid[MAX_PATH]) {
-    for (int attempt = 0; attempt < 30; attempt++) {
-        wchar_t volName[MAX_PATH] = {0};
-        HANDLE hFind = FindFirstVolumeW(volName, MAX_PATH);
-        if (hFind != INVALID_HANDLE_VALUE) {
-            do {
-                size_t len = wcslen(volName);
-                if (len == 0) continue;
-
-                wchar_t volOpen[MAX_PATH];
-                wcsncpy(volOpen, volName, MAX_PATH - 1);
-                volOpen[MAX_PATH - 1] = L'\0';
-                if (volOpen[len - 1] == L'\\') volOpen[len - 1] = L'\0';
-
-                HANDLE hVol = CreateFileW(volOpen, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                          NULL, OPEN_EXISTING, 0, NULL);
-                if (hVol != INVALID_HANDLE_VALUE) {
-                    BYTE extBuf[sizeof(VOLUME_DISK_EXTENTS) + 8 * sizeof(DISK_EXTENT)] = {0};
-                    DWORD bytesRet = 0;
-                    if (DeviceIoControl(hVol, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-                                        NULL, 0, extBuf, sizeof(extBuf), &bytesRet, NULL)) {
-                        VOLUME_DISK_EXTENTS *ext = (VOLUME_DISK_EXTENTS *)extBuf;
-                        for (DWORD i = 0; i < ext->NumberOfDiskExtents; i++) {
-                            if (ext->Extents[i].DiskNumber == targetDisk) {
-                                // ver si ya se puede usar
-                                wchar_t fsName[32] = {0};
-                                if (GetVolumeInformationW(volName, NULL, 0, NULL, NULL, NULL, fsName, 32)) {
-                                    wcsncpy(outVolGuid, volName, MAX_PATH - 1);
-                                    outVolGuid[MAX_PATH - 1] = L'\0';
-                                    CloseHandle(hVol);
-                                    FindVolumeClose(hFind);
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                    CloseHandle(hVol);
-                }
-            } while (FindNextVolumeW(hFind, volName, MAX_PATH));
-            FindVolumeClose(hFind);
-        }
-        Sleep(500);
-    }
-    return false;
-}
-
-// copia BOOTX64.EFI a la USB y verifica
-static bool copy_and_verify_efi(const wchar_t *srcPath, const wchar_t *volGuid, DWORD targetDisk) {
-    wchar_t dirEfi[MAX_PATH], dirBoot[MAX_PATH], dstPath[MAX_PATH];
-    swprintf(dirEfi,  MAX_PATH, L"%sEFI", volGuid);
-    swprintf(dirBoot, MAX_PATH, L"%sEFI\\BOOT", volGuid);
-    swprintf(dstPath, MAX_PATH, L"%sEFI\\BOOT\\BOOTX64.EFI", volGuid);
-
-    if (!CreateDirectoryW(dirEfi, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        print_win32_error("No se pudo crear la carpeta EFI en la USB", GetLastError());
-        return false;
-    }
-    if (!CreateDirectoryW(dirBoot, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) {
-        print_win32_error("No se pudo crear la carpeta EFI\\BOOT en la USB", GetLastError());
-        return false;
-    }
-
-    HANDLE hSrc = CreateFileW(srcPath, GENERIC_READ, FILE_SHARE_READ,
-                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hSrc == INVALID_HANDLE_VALUE) {
-        print_win32_error("No se encontro el archivo fuente BOOTX64.EFI", GetLastError());
-        return false;
-    }
-
-    LARGE_INTEGER srcSize = {0};
-    if (!GetFileSizeEx(hSrc, &srcSize) || srcSize.QuadPart <= 0) {
-        print_win32_error("Archivo fuente BOOTX64.EFI vacio o invalido", GetLastError());
-        CloseHandle(hSrc);
-        return false;
-    }
-
-    HANDLE hDst = CreateFileW(dstPath, GENERIC_WRITE, 0,
-                              NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hDst == INVALID_HANDLE_VALUE) {
-        print_win32_error("No se pudo crear BOOTX64.EFI en la USB", GetLastError());
-        CloseHandle(hSrc);
-        return false;
-    }
-
-    BYTE buf[16384];
-    DWORD bytesRead = 0, bytesWritten = 0;
-    LONGLONG totalCopied = 0;
-    bool ok = true;
-
-    while (ReadFile(hSrc, buf, sizeof(buf), &bytesRead, NULL) && bytesRead > 0) {
-        if (!WriteFile(hDst, buf, bytesRead, &bytesWritten, NULL) || bytesWritten != bytesRead) {
-            print_win32_error("Fallo al escribir BOOTX64.EFI en la USB", GetLastError());
-            ok = false;
-            break;
-        }
-        totalCopied += bytesWritten;
-        int pct = 75 + (int)((totalCopied * 15LL) / srcSize.QuadPart);
-        draw_progress("Copiando EFI\\BOOT\\BOOTX64.EFI...", pct);
-    }
-
-    if (ok && !FlushFileBuffers(hDst)) {
-        print_win32_error("FlushFileBuffers fallo al vaciar BOOTX64.EFI a la USB", GetLastError());
-        ok = false;
-    }
-
-    CloseHandle(hDst);
-    if (!ok) {
-        CloseHandle(hSrc);
-        return false;
-    }
-
-    // comparar el archivo copiado con el original
-    draw_progress("Verificando integridad de BOOTX64.EFI...", 92);
-    SetFilePointer(hSrc, 0, NULL, FILE_BEGIN);
-
-    HANDLE hVerify = CreateFileW(dstPath, GENERIC_READ, FILE_SHARE_READ,
-                                 NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    if (hVerify == INVALID_HANDLE_VALUE) {
-        print_win32_error("No se pudo reabrir BOOTX64.EFI para verificacion", GetLastError());
-        CloseHandle(hSrc);
-        return false;
-    }
-
-    LARGE_INTEGER dstSize = {0};
-    if (!GetFileSizeEx(hVerify, &dstSize) || dstSize.QuadPart != srcSize.QuadPart) {
-        fprintf(stderr, "\n[ERROR] Verificacion fallida: el tamano escrito no coincide.\n");
-        CloseHandle(hVerify);
-        CloseHandle(hSrc);
-        return false;
-    }
-
-    BYTE bufA[16384], bufB[16384];
-    DWORD rA = 0, rB = 0;
-    while (ReadFile(hSrc, bufA, sizeof(bufA), &rA, NULL) && rA > 0) {
-        if (!ReadFile(hVerify, bufB, rA, &rB, NULL) || rB != rA || memcmp(bufA, bufB, rA) != 0) {
-            fprintf(stderr, "\n[ERROR] Verificacion fallida: los bytes escritos difieren del original.\n");
-            CloseHandle(hVerify);
-            CloseHandle(hSrc);
-            return false;
-        }
-    }
-    CloseHandle(hVerify);
-    CloseHandle(hSrc);
-
-    // revisar que el MBR y el FAT32 quedaron bien
-    draw_progress("Verificando estructura MBR y FAT32...", 97);
-    wchar_t diskPath[64];
-    swprintf(diskPath, 64, L"\\\\.\\PhysicalDrive%lu", (unsigned long)targetDisk);
-    HANDLE hDisk = CreateFileW(diskPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               NULL, OPEN_EXISTING, 0, NULL);
-    if (hDisk == INVALID_HANDLE_VALUE) {
-        print_win32_error("No se pudo abrir la USB para verificar el sector de arranque", GetLastError());
-        return false;
-    }
-
-    BYTE sec[512] = {0};
-    DWORD rd = 0;
-    bool structOk = false;
-    if (ReadFile(hDisk, sec, 512, &rd, NULL) && rd == 512 && sec[510] == 0x55 && sec[511] == 0xAA) {
-        LARGE_INTEGER off;
-        off.QuadPart = (LONGLONG)(PART_START_LBA * SECTOR_SIZE);
-        if (SetFilePointerEx(hDisk, off, NULL, FILE_BEGIN) &&
-            ReadFile(hDisk, sec, 512, &rd, NULL) && rd == 512 &&
-            sec[510] == 0x55 && sec[511] == 0xAA &&
-            memcmp(sec + 82, "FAT32   ", 8) == 0) {
-            structOk = true;
-        }
-    }
-    CloseHandle(hDisk);
-
-    if (!structOk) {
-        fprintf(stderr, "\n[ERROR] Verificacion fallida: firma MBR o encabezado FAT32 invalido.\n");
-        return false;
-    }
-
-    draw_progress("Preparacion y verificacion completas", 100);
-    printf("\n");
-    return true;
 }
 
 int main(int argc, char *argv[]) {
@@ -635,10 +553,28 @@ int main(int argc, char *argv[]) {
 
     DWORD attr = GetFileAttributesW(srcEfi);
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-        fprintf(stderr, "[ERROR] No se encontro el archivo fuente '%ls'.\n", srcEfi);
-        fprintf(stderr, "        Ejecuta desde Proyecto3/ o pasa la ruta como argumento.\n");
+        fprintf(stderr, "[ERROR] No se encontro '%ls'.\n", srcEfi);
+        fprintf(stderr, "        Ejecuta el programa dentro de la carpeta Proyecto3.\n");
         return 1;
     }
+
+    // leemos BOOTX64.EFI completo en memoria
+    FILE *f = _wfopen(srcEfi, L"rb");
+    if (!f) {
+        fprintf(stderr, "[ERROR] No se pudo abrir '%ls'.\n", srcEfi);
+        return 1;
+    }
+    fseek(f, 0, SEEK_END);
+    uint32_t efiSize = (uint32_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (efiSize == 0) {
+        fprintf(stderr, "[ERROR] BOOTX64.EFI esta vacio.\n");
+        fclose(f);
+        return 1;
+    }
+    BYTE *efi = (BYTE *)malloc(efiSize);
+    fread(efi, 1, efiSize, f);
+    fclose(f);
 
     DWORD sysDisk = get_system_disk_number();
     DiskInfo usbList[MAX_DRIVES];
@@ -670,7 +606,7 @@ int main(int argc, char *argv[]) {
     printf("-------------------------------------------------------------------------\n");
 
     if (usbCount == 0) {
-        fprintf(stderr, "[ERROR] No se encontro ninguna memoria USB valida conectada.\n");
+        fprintf(stderr, "[ERROR] No hay ninguna USB conectada.\n");
         return 1;
     }
 
@@ -712,30 +648,20 @@ int main(int argc, char *argv[]) {
     }
     trim_spaces(confirm);
     if (strcmp(confirm, "CONFIRMAR") != 0) {
-        printf("Confirmacion incorrecta. No se realizo ningun cambio.\n");
+        printf("No escribiste CONFIRMAR, no se hizo nada.\n");
         return 0;
     }
 
     printf("\nIniciando preparacion de la USB...\n");
-    if (!partition_and_format_fat32(&target)) {
-        fprintf(stderr, "[FALLO] La preparacion fue interrumpida durante el particionado/formateo.\n");
+    if (!preparar_disco(&target, efi, efiSize)) {
+        fprintf(stderr, "[ERROR] No se pudo preparar la USB.\n");
+        free(efi);
         return 1;
     }
+    free(efi);
 
-    draw_progress("Esperando montaje del volumen FAT32...", 70);
-    wchar_t volGuid[MAX_PATH] = {0};
-    if (!wait_for_volume_guid(target.diskNumber, volGuid)) {
-        fprintf(stderr, "\n[ERROR] Windows no monto el volumen FAT32 a tiempo.\n");
-        return 1;
-    }
-
-    if (!copy_and_verify_efi(srcEfi, volGuid, target.diskNumber)) {
-        fprintf(stderr, "[FALLO] Error al copiar o verificar el programa de arranque.\n");
-        return 1;
-    }
-
-    printf("\n[EXITO] USB lista y verificada.\n");
-    printf("        Estructura creada: EFI\\BOOT\\BOOTX64.EFI en particion FAT32.\n");
-    printf("        Recuerda desactivar Secure Boot para que arranque.\n");
+    printf("\nUSB lista!\n");
+    printf("Se escribio EFI\\BOOT\\BOOTX64.EFI en la particion FAT32.\n");
+    printf("Recuerda desactivar Secure Boot para que arranque.\n");
     return 0;
 }

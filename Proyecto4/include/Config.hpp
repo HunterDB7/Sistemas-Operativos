@@ -73,8 +73,8 @@ bool desmontarDispositivo(const Dispositivo& d);
 // Imagen.cpp
 bool leerImagen(const std::string& ruta, Imagen& img);
 
-// Raw.cpp (integrante 1)
+// Raw.cpp
 bool escribirRaw(const Config& c, Progreso& p);
 
-// Iso.cpp (integrante 2)
+// Iso.cpp
 bool prepararIso(const Config& c, Progreso& p);

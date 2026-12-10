@@ -49,15 +49,26 @@ std::vector<Dispositivo> listarDispositivos() {
     std::istringstream salida(ejecutar("lsblk -d -b -n -P -o NAME,SIZE,TYPE,TRAN,MODEL,SERIAL"));
     std::string linea;
     while (getline(salida, linea)) {
-        // solo discos conectados por USB
-        if (valor(linea, "TYPE") != "disk" || valor(linea, "TRAN") != "usb") continue;
-
         Dispositivo d;
         d.nombre = valor(linea, "NAME");
         d.ruta = "/dev/" + d.nombre;
         d.tamano = atoll(valor(linea, "SIZE").c_str());
         d.modelo = valor(linea, "MODEL");
         d.serial = valor(linea, "SERIAL");
+
+        // USB de prueba: un archivo usb_prueba.img conectado con losetup
+        // (sirve para probar en WSL o una PC sin memoria USB)
+        std::string archivo = recortar(ejecutar("cat /sys/block/" + d.nombre + "/loop/backing_file 2>/dev/null"));
+        bool dePrueba = valor(linea, "TYPE") == "loop" && archivo.size() >= 14 &&
+                        archivo.compare(archivo.size() - 14, 14, "usb_prueba.img") == 0;
+        if (dePrueba) {
+            d.modelo = "USB de prueba";
+            d.serial = archivo;
+        }
+
+        // solo discos conectados por USB (o la USB de prueba)
+        bool esUsb = valor(linea, "TYPE") == "disk" && valor(linea, "TRAN") == "usb";
+        if (!esUsb && !dePrueba) continue;
 
         if (d.tamano == 0) continue;                          // lector sin memoria
         if (d.modelo.empty() && d.serial.empty()) continue;  // no se puede identificar
@@ -80,7 +91,7 @@ bool verificarDispositivo(const Dispositivo& d) {
 
 // Desmonta todas las particiones montadas de la USB
 bool desmontarDispositivo(const Dispositivo& d) {
-    std::istringstream salida(ejecutar("lsblk -n -l -P -o PATH,MOUNTPOINT " + d.ruta));
+    std::istringstream salida(ejecutar("lsblk -n -P -o PATH,MOUNTPOINT " + d.ruta));
     std::string linea;
     while (getline(salida, linea)) {
         std::string punto = valor(linea, "MOUNTPOINT");

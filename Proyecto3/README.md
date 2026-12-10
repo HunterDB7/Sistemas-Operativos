@@ -16,7 +16,7 @@ pacman -S mingw-w64-x86_64-gcc
 Compilar:
 
 ```bash
-x86_64-w64-mingw32-gcc -ffreestanding -nostdlib -Wl,--subsystem,10 -e efi_main -o esp/EFI/BOOT/BOOTX64.EFI boot.c
+x86_64-w64-mingw32-gcc -ffreestanding -nostdlib "-Wl,--subsystem,10" -e efi_main -o esp/EFI/BOOT/BOOTX64.EFI boot.c
 ```
 
 Ejecutar en QEMU (PowerShell):

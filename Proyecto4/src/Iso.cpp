@@ -1,5 +1,6 @@
 // Modo ISO: particiona, formatea, copia los archivos de la ISO, pone el arranque y verifica
 
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -116,6 +117,7 @@ static bool compararArchivos(Progreso& p, long long total, std::string& archivoM
 bool prepararIso(const Config& c, Progreso& p) {
     std::string disco = c.disp.ruta;
     std::string particion = disco + "1";   // ej: /dev/sdb1
+    if (isdigit(disco.back())) particion = disco + "p1";   // ej: /dev/loop3p1
     desmontarTodo();
 
     ponerEtapa(p, "Comprobando dispositivo", 0);
