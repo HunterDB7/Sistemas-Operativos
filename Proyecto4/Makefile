@@ -1,3 +1,5 @@
+# Compila el preparador de USB
+
 CXX = g++
 CXXFLAGS = -std=c++17 -Wall -Iinclude -pthread
 

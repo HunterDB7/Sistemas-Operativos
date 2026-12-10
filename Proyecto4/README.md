@@ -4,7 +4,7 @@ Instalar dependencias:
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential libncurses-dev
+sudo apt install -y build-essential libncurses-dev dosfstools ntfs-3g grub-pc-bin
 ```
 
 Compilar:

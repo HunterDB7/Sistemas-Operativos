@@ -1,240 +1,235 @@
-// Modo de preparacion desde ISO (integrante 2)
-//
-// Pasos que faltan:
-//  1. verificarDispositivo() y desmontarDispositivo()
-//  2. crear la tabla de particiones (c.particion: MBR o GPT)
-//  3. formatear (c.fs, c.etiqueta, c.unidad, c.rapido)
-//  4. copiar los archivos de la ISO (c.img.ruta)
-//  5. instalar lo necesario para arrancar (c.destino: BIOS o UEFI)
-//  6. sincronizar y verificar
-// Usar ponerEtapa() para el progreso, revisar p.cancelar y terminar con terminar().
+// Modo ISO: particiona, formatea, copia los archivos de la ISO, pone el arranque y verifica
 
-// Modo de preparacion desde ISO (integrante 2)
-// Realiza particionado (MBR/GPT), formateo (FAT32/NTFS), copia desde ISO,
-// configuracion de arranque (BIOS/UEFI), sincronizacion y verificacion completa.
-
-// Modo de preparacion desde ISO (integrante 2)
-// Coordina el flujo completo llamando a los submodulos de disco, arranque y verificacion.
-
-#include "IsoInterno.hpp"
-
-#include <sys/statvfs.h>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <unistd.h>
-#include <utility>
-#include <vector>
+
+#include "Config.hpp"
 
 namespace fs = std::filesystem;
-using namespace iso_interno;
+
+// aqui se montan la ISO y la USB mientras se trabaja
+const std::string DIR_ISO = "/tmp/preparador_iso";
+const std::string DIR_USB = "/tmp/preparador_usb";
+
+// corre un comando sin mostrar nada, devuelve true si salio bien
+static bool correr(const std::string& comando) {
+    return system((comando + " > /dev/null 2>&1").c_str()) == 0;
+}
+
+// desmonta la ISO y la USB por si quedaron montadas
+static void desmontarTodo() {
+    correr("umount " + DIR_USB);
+    correr("umount " + DIR_ISO);
+}
+
+static bool fallar(Progreso& p, const std::string& mensaje) {
+    desmontarTodo();
+    terminar(p, false, mensaje);
+    return false;
+}
+
+// suma el tamano de los archivos de la ISO y revisa si hay alguno de mas de 4 GB
+static long long tamanoArchivos(bool& hayGrande) {
+    long long total = 0;
+    hayGrande = false;
+    try {
+        for (const auto& e : fs::recursive_directory_iterator(DIR_ISO)) {
+            if (e.is_symlink() || !e.is_regular_file()) continue;
+            long long tam = e.file_size();
+            if (tam > 4294967295LL) hayGrande = true;
+            total += tam;
+        }
+    } catch (...) {
+        return -1;
+    }
+    return total;
+}
+
+// copia los archivos de la ISO a la USB y va mostrando el progreso
+static bool copiarArchivos(Progreso& p, long long total) {
+    std::vector<char> buf(1024 * 1024);
+    long long copiados = 0;
+    try {
+        for (const auto& e : fs::recursive_directory_iterator(DIR_ISO)) {
+            if (e.is_symlink()) continue;   // FAT32 no tiene enlaces simbolicos
+            fs::path destino = DIR_USB / fs::relative(e.path(), DIR_ISO);
+
+            if (e.is_directory()) {
+                fs::create_directories(destino);
+                continue;
+            }
+
+            std::ifstream entrada(e.path(), std::ios::binary);
+            std::ofstream salida(destino, std::ios::binary);
+            if (!entrada || !salida) return false;
+
+            while (entrada) {
+                if (p.cancelar) return false;
+                entrada.read(buf.data(), buf.size());
+                salida.write(buf.data(), entrada.gcount());
+                copiados += entrada.gcount();
+                ponerEtapa(p, "Copiando archivos de la ISO", 20 + copiados * 50 / total);
+            }
+            salida.close();
+            if (salida.fail()) return false;
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+// compara cada archivo de la ISO con el que quedo en la USB
+static bool compararArchivos(Progreso& p, long long total, std::string& archivoMalo) {
+    std::vector<char> a(1024 * 1024), b(1024 * 1024);
+    long long revisados = 0;
+    try {
+        for (const auto& e : fs::recursive_directory_iterator(DIR_ISO)) {
+            if (e.is_symlink() || !e.is_regular_file()) continue;
+            fs::path rel = fs::relative(e.path(), DIR_ISO);
+            fs::path enUsb = DIR_USB / rel;
+            archivoMalo = rel.string();
+
+            if (!fs::exists(enUsb) || fs::file_size(enUsb) != e.file_size()) return false;
+
+            std::ifstream f1(e.path(), std::ios::binary);
+            std::ifstream f2(enUsb, std::ios::binary);
+            while (f1) {
+                if (p.cancelar) return false;
+                f1.read(a.data(), a.size());
+                f2.read(b.data(), a.size());
+                if (f1.gcount() != f2.gcount()) return false;
+                if (memcmp(a.data(), b.data(), f1.gcount()) != 0) return false;
+                revisados += f1.gcount();
+                ponerEtapa(p, "Verificando archivos copiados", 72 + revisados * 18 / total);
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
 
 bool prepararIso(const Config& c, Progreso& p) {
-    RecursosTemporales rec;
-    std::string errMsg;
+    std::string disco = c.disp.ruta;
+    std::string particion = disco + "1";   // ej: /dev/sdb1
+    desmontarTodo();
 
-    // 1. Verificar permisos y herramientas necesarias
-    ponerEtapa(p, "Comprobando permisos y herramientas", 1);
-    if (geteuid() != 0) {
-        terminar(p, false, "Sin permisos: ejecuta la aplicacion con sudo");
-        return false;
-    }
-    if (buscarBinario("sfdisk").empty()) {
-        terminar(p, false, "Falta la herramienta 'sfdisk' (paquete util-linux)");
-        return false;
-    }
-    if (c.fs == FS_FAT32 && buscarBinario("mkfs.vfat").empty()) {
-        terminar(p, false, "Falta 'mkfs.vfat' para formatear FAT32 (instala dosfstools)");
-        return false;
-    }
-    if (c.fs == FS_NTFS && buscarBinario("mkfs.ntfs").empty()) {
-        terminar(p, false, "Falta 'mkfs.ntfs' para formatear NTFS (instala ntfs-3g)");
-        return false;
-    }
+    ponerEtapa(p, "Comprobando dispositivo", 0);
+    if (geteuid() != 0) return fallar(p, "Sin permisos: ejecuta el programa con sudo");
+    if (!verificarDispositivo(c.disp)) return fallar(p, "La USB cambio o se desconecto. No se escribio nada");
+    if (p.cancelar) return fallar(p, "Cancelado antes de empezar, no se escribio nada");
 
-    // 2. Revalidar identidad del dispositivo y desmontar particiones
-    ponerEtapa(p, "Comprobando dispositivo USB", 3);
-    if (!verificarDispositivo(c.disp)) {
-        terminar(p, false, "La USB cambio o se desconecto. No se escribio nada");
-        return false;
-    }
-    if (p.cancelar) {
-        terminar(p, false, "Operacion cancelada antes de modificar la USB");
-        return false;
-    }
+    ponerEtapa(p, "Desmontando particiones", 2);
+    if (!desmontarDispositivo(c.disp)) return fallar(p, "No se pudieron desmontar las particiones de la USB");
 
-    ponerEtapa(p, "Desmontando particiones existentes", 5);
-    if (!desmontarDispositivo(c.disp)) {
-        terminar(p, false, "No se pudieron desmontar las particiones actuales de la USB");
-        return false;
+    // 1. Tabla de particiones con una sola particion que empieza en 1 MB
+    ponerEtapa(p, "Creando particiones", 5);
+    std::string tabla;
+    if (c.particion == PART_GPT) tabla = "label: gpt\\nstart=2048, type=U\\n";                 // U = particion EFI
+    else if (c.fs == FS_FAT32) tabla = "label: dos\\nstart=2048, type=c, bootable\\n";         // c = FAT32
+    else tabla = "label: dos\\nstart=2048, type=7, bootable\\n";                               // 7 = NTFS
+
+    if (!correr("printf '" + tabla + "' | sfdisk --wipe always " + disco)) {
+        return fallar(p, "Error al crear las particiones con sfdisk");
     }
+    // esperar a que el sistema vea la nueva particion
+    correr("udevadm settle");
+    for (int i = 0; i < 10 && access(particion.c_str(), F_OK) != 0; i++) sleep(1);
+    if (access(particion.c_str(), F_OK) != 0) return fallar(p, "No aparecio la particion " + particion);
+    if (p.cancelar) return fallar(p, "Cancelado: la USB quedo incompleta");
 
-    // 3. Limpiar cabeceras y crear tabla de particiones (MBR o GPT)
-    ponerEtapa(p, c.particion == PART_GPT ? "Creando particion GPT" : "Creando particion MBR", 8);
-    if (!limpiarCabecerasDisco(c.disp.ruta, static_cast<uint64_t>(c.disp.tamano), errMsg) ||
-        !crearTablaParticiones(c, p, errMsg)) {
-        terminar(p, false, errMsg);
-        return false;
+    // 2. Formato
+    ponerEtapa(p, "Formateando la particion", 10);
+    std::string comando;
+    if (c.fs == FS_FAT32) {
+        comando = "mkfs.vfat -F 32 -n '" + c.etiqueta + "'";
+        if (c.unidad > 0) comando += " -s " + std::to_string(c.unidad / 512);  // sectores por unidad
+        if (!c.rapido) comando += " -c";                                       // completo: revisa sectores malos
+    } else {
+        comando = "mkfs.ntfs -L '" + c.etiqueta + "'";
+        if (c.unidad > 0) comando += " -c " + std::to_string(c.unidad);
+        if (c.rapido) comando += " -Q";                                        // rapido: no llena de ceros
     }
-
-    std::string partRuta = rutaParticion(c.disp.ruta, 1);
-
-    // 4. Formatear particion (FAT32 o NTFS)
-    if (!formatearParticion(c, partRuta, p, errMsg)) {
-        terminar(p, false, errMsg);
-        return false;
+    if (!correr(comando + " " + particion)) {
+        return fallar(p, "Error al formatear (revisa que esten instalados dosfstools y ntfs-3g)");
     }
+    if (p.cancelar) return fallar(p, "Cancelado: la USB quedo formateada pero vacia");
 
-    // 5. Montar ISO y volumen USB
-    ponerEtapa(p, "Montando imagen ISO y volumen USB", 28);
-    rec.dirIso = crearDirTemporal("usb_iso_");
-    rec.dirUsb = crearDirTemporal("usb_dst_");
-    if (rec.dirIso.empty() || rec.dirUsb.empty()) {
-        terminar(p, false, "No se pudieron crear directorios temporales en /tmp");
-        return false;
+    // 3. Montar la ISO y la USB
+    ponerEtapa(p, "Montando la ISO y la USB", 18);
+    fs::create_directories(DIR_ISO);
+    fs::create_directories(DIR_USB);
+    if (!correr("mount -o loop,ro '" + c.img.ruta + "' " + DIR_ISO)) {
+        return fallar(p, "No se pudo montar la ISO (imagen danada o no admitida)");
+    }
+    if (!correr("mount " + particion + " " + DIR_USB)) {
+        return fallar(p, "No se pudo montar la particion de la USB");
     }
 
-    std::string salidaMount;
-    if (ejecutarComando({"mount", "-o", "ro,loop", c.img.ruta, rec.dirIso}, "", salidaMount, p) != 0) {
-        terminar(p, false, "No se pudo montar la ISO (imagen no admitida o corrupta): " + recortarTexto(salidaMount));
-        return false;
-    }
-    rec.isoMontada = true;
+    // 4. Revisar limite de 4 GB y espacio libre
+    bool hayGrande = false;
+    long long total = tamanoArchivos(hayGrande);
+    if (total <= 0) return fallar(p, "No se pudieron leer los archivos de la ISO");
+    if (hayGrande && c.fs == FS_FAT32) return fallar(p, "La ISO tiene archivos de mas de 4 GB y FAT32 no los permite");
+    if (total > (long long)fs::space(DIR_USB).available) return fallar(p, "No hay espacio suficiente en la USB");
 
-    if (!montarParticionUsb(partRuta, rec.dirUsb, c.fs, false, salidaMount, p)) {
-        terminar(p, false, "No se pudo montar la particion recien formateada: " + recortarTexto(salidaMount));
-        return false;
-    }
-    rec.usbMontada = true;
-
-    // 6. Escanear archivos, validar limite de 4 GB (FAT32) y espacio libre
-    ponerEtapa(p, "Analizando archivos y capacidad disponible", 29);
-    std::vector<fs::path> directorios;
-    std::vector<std::pair<fs::path, fs::path>> listaArchivos;
-    uint64_t totalBytes = 0;
-
-    std::error_code ec;
-    for (const auto& entry : fs::recursive_directory_iterator(rec.dirIso, fs::directory_options::skip_permission_denied, ec)) {
-        if (p.cancelar) {
-            terminar(p, false, "Cancelado analizando la ISO: la USB fue formateada pero esta vacia");
-            return false;
-        }
-        fs::path rel = fs::relative(entry.path(), rec.dirIso, ec);
-        if (ec) continue;
-
-        if (entry.is_symlink(ec)) {
-            if (fs::is_regular_file(entry.path(), ec)) {
-                uint64_t tam = fs::file_size(entry.path(), ec);
-                if (!ec) {
-                    if (c.fs == FS_FAT32 && tam > LIMITE_FAT32) {
-                        terminar(p, false, "El archivo '" + rel.string() + "' supera el limite de 4 GB de FAT32");
-                        return false;
-                    }
-                    totalBytes += tam;
-                    listaArchivos.push_back({entry.path(), rel});
-                }
-            }
-            continue;
-        }
-
-        if (entry.is_directory(ec)) {
-            directorios.push_back(rel);
-        } else if (entry.is_regular_file(ec)) {
-            uint64_t tam = entry.file_size(ec);
-            if (!ec) {
-                if (c.fs == FS_FAT32 && tam > LIMITE_FAT32) {
-                    terminar(p, false, "El archivo '" + rel.string() + "' supera el limite de 4 GB de FAT32");
-                    return false;
-                }
-                totalBytes += tam;
-                listaArchivos.push_back({entry.path(), rel});
-            }
-        }
+    // 5. Copiar los archivos
+    if (!copiarArchivos(p, total)) {
+        if (p.cancelar) return fallar(p, "Cancelado: la USB quedo incompleta y no va a arrancar");
+        return fallar(p, "Error copiando archivos a la USB (se desconecto o no hay espacio)");
     }
 
-    if (listaArchivos.empty()) {
-        terminar(p, false, "La imagen ISO no contiene archivos copiables o su formato no es compatible");
-        return false;
-    }
-
-    struct statvfs vfs {};
-    if (statvfs(rec.dirUsb.c_str(), &vfs) == 0) {
-        uint64_t libre = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
-        if (totalBytes + MARGEN_ESPACIO > libre) {
-            terminar(p, false, "Capacidad insuficiente en la USB: se requieren " +
-                     textoTamano(static_cast<long long>(totalBytes + MARGEN_ESPACIO)) +
-                     " y hay " + textoTamano(static_cast<long long>(libre)));
-            return false;
-        }
-    }
-
-    // 7. Copiar archivos registrando sus hashes
-    ponerEtapa(p, "Copiando archivos de la ISO", 30);
-    for (const fs::path& dirRel : directorios) {
-        fs::create_directories(fs::path(rec.dirUsb) / dirRel, ec);
-    }
-
-    std::vector<ArchivoCopiado> copiados;
-    copiados.reserve(listaArchivos.size());
-    uint64_t bytesCopiados = 0;
-
-    for (const auto& par : listaArchivos) {
-        fs::path dst = fs::path(rec.dirUsb) / par.second;
-        fs::create_directories(dst.parent_path(), ec);
-
-        uint64_t hash = 0, tam = 0;
-        if (!copiarArchivoUnico(par.first, dst, bytesCopiados, totalBytes, hash, tam, p, errMsg)) {
-            terminar(p, false, errMsg);
-            return false;
-        }
-        copiados.push_back({par.second.generic_string(), tam, hash});
-    }
-
-    // 8. Configurar arranque (UEFI o BIOS)
-    InfoArranqueBios infoBios;
-    bool arranqueOk = (c.destino == DEST_UEFI)
-        ? configurarArranqueUefi(c, rec.dirUsb, p, errMsg)
-        : prepararArranqueBiosMontado(c, rec.dirUsb, infoBios, p, errMsg);
-    if (!arranqueOk) {
-        terminar(p, false, errMsg);
-        return false;
-    }
-
-    // 9. Sincronizar, desmontar y finalizar SYSLINUX si corresponde
-    ponerEtapa(p, "Sincronizando escrituras pendientes", 82);
+    // 6. Sincronizar y volver a montar, asi la verificacion lee de la USB y no de la memoria
+    ponerEtapa(p, "Sincronizando escrituras pendientes", 70);
     sync();
-    rec.desmontarUsb();
-    rec.desmontarIso();
+    correr("umount " + DIR_USB);
+    correr("blockdev --flushbufs " + particion);
+    if (!correr("mount " + particion + " " + DIR_USB)) {
+        return fallar(p, "No se pudo volver a montar la USB para verificar");
+    }
 
-    if (c.destino == DEST_BIOS && infoBios.usaSyslinux) {
-        if (!finalizarSyslinuxDesmontado(c, partRuta, infoBios, p, errMsg)) {
-            terminar(p, false, errMsg);
-            return false;
+    // 7. Verificar los archivos copiados
+    std::string archivoMalo;
+    if (!compararArchivos(p, total, archivoMalo)) {
+        if (p.cancelar) return fallar(p, "Verificacion cancelada: la USB se preparo pero NO se verifico");
+        return fallar(p, "Error de verificacion en el archivo " + archivoMalo);
+    }
+
+    // 8. Arranque
+    ponerEtapa(p, "Configurando el arranque", 92);
+    if (c.destino == DEST_UEFI) {
+        // el firmware UEFI busca este archivo (en FAT32 no importan las mayusculas)
+        if (!fs::exists(DIR_USB + "/EFI/BOOT/BOOTX64.EFI")) {
+            return fallar(p, "La ISO no trae EFI/BOOT/BOOTX64.EFI, no puede arrancar en UEFI");
         }
-        sync();
+    } else {
+        // para BIOS se instala GRUB en el MBR y usa el grub.cfg que trae la ISO
+        if (!fs::exists(DIR_USB + "/boot/grub/grub.cfg")) {
+            return fallar(p, "La ISO no trae boot/grub/grub.cfg, no se puede preparar para BIOS");
+        }
+        if (!correr("grub-install --target=i386-pc --force --boot-directory=" + DIR_USB + "/boot " + disco)) {
+            return fallar(p, "Error instalando GRUB (instala grub-pc-bin)");
+        }
+    }
+    sync();
+    desmontarTodo();
+
+    // 9. Revisar que la tabla de particiones y el formato sean los elegidos
+    ponerEtapa(p, "Verificando particiones y formato", 96);
+    std::string tipoTabla = ejecutar("blkid -p -o value -s PTTYPE " + disco);
+    std::string tipoFs = ejecutar("blkid -p -o value -s TYPE " + particion);
+    if (tipoTabla.find(c.particion == PART_GPT ? "gpt" : "dos") == std::string::npos) {
+        return fallar(p, "Error de verificacion: la tabla de particiones no es la elegida");
+    }
+    if (tipoFs.find(c.fs == FS_FAT32 ? "vfat" : "ntfs") == std::string::npos) {
+        return fallar(p, "Error de verificacion: el formato de la particion no es el elegido");
     }
 
-    vaciarCacheBloque(partRuta);
-    vaciarCacheBloque(c.disp.ruta);
-
-    // 10. Verificar particiones, formato y archivos copiados
-    ponerEtapa(p, "Verificando particiones y formato", 85);
-    if (!verificarEstructuraDisco(c, partRuta, errMsg)) {
-        terminar(p, false, errMsg);
-        return false;
-    }
-
-    if (!montarParticionUsb(partRuta, rec.dirUsb, c.fs, true, salidaMount, p)) {
-        terminar(p, false, "Verificacion fallida: no se pudo remontar la USB: " + recortarTexto(salidaMount));
-        return false;
-    }
-    rec.usbMontada = true;
-
-    ponerEtapa(p, "Verificando archivos en la USB", 86);
-    if (!verificarArchivosCopiados(c, rec.dirUsb, copiados, totalBytes, p, errMsg)) {
-        terminar(p, false, errMsg);
-        return false;
-    }
-
-    rec.desmontarUsb();
-    ponerEtapa(p, "Completado", 100);
-    terminar(p, true, "Listo: USB preparada desde ISO y verificada correctamente");
+    ponerEtapa(p, "Listo", 100);
+    terminar(p, true, "Listo: la USB se preparo desde la ISO y se verifico correctamente");
     return true;
 }
